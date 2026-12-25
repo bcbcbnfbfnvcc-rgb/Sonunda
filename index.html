@@ -5,34 +5,30 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Mahnı sifarişi: !sr</title>
 <style>
-:root{color-scheme:light dark;--bg:#eef0f7;--card:#fff;--ink:#181a33;--line:#c9cce0;--acc:#4b3fd1}
-@media(prefers-color-scheme:dark){:root{--bg:#141529;--card:#1f2140;--ink:#eceefd;--line:#3b3e68;--acc:#8f85ff}}
-body{margin:0 auto;max-width:720px;padding:16px;background:var(--bg);color:var(--ink);font:16px system-ui,sans-serif}
-input,button{font:inherit;padding:10px;border-radius:8px;border:1px solid var(--line);background:var(--card);color:var(--ink)}
-input{width:100%;box-sizing:border-box;margin-bottom:8px}
-button{background:var(--acc);border-color:var(--acc);color:#fff;cursor:pointer}
-#box{aspect-ratio:16/9;background:#000;margin:14px 0;border-radius:12px;overflow:hidden}
-#box iframe{width:100%;height:100%}
-li{padding:8px 0;border-bottom:1px solid var(--line);overflow-wrap:anywhere}
+html,body{margin:0;height:100%;overflow:hidden;background:#fff;color:#000;font:clamp(16px,3vw,40px) system-ui,sans-serif}
+body{display:flex;flex-direction:column;height:100dvh}
+#box{flex:1;min-height:0;position:relative}
+#box iframe{position:absolute;inset:0;width:100%;height:100%}
+#status{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;text-align:center;padding:24px;background:#fff}
+#status[hidden]{display:none}
+footer{display:flex;justify-content:space-between;gap:32px;padding:1.4em 6% 1.4em 8%;border-top:.3em solid #000}
+footer div{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+#user{flex-shrink:0;max-width:40%}
 </style>
 </head>
 <body>
-<h1>Canlıdan mahnı sifarişi</h1>
-<input id="key" type="password" placeholder="YouTube API açarı">
-<input id="who" placeholder="@username və ya canlının linki">
-<button id="go">Qoşul</button> <button id="skip">Növbəti mahnı</button>
-<p id="status" role="status">Açarı və username yazıb “Qoşul” bas.</p>
-<div id="box"><div id="player"></div></div>
-<h2 id="now">Hazırda mahnı yoxdur</h2>
-<ol id="list"></ol>
+<div id="box"><div id="player"></div><div id="status" role="status">Qoşulur…</div></div>
+<footer><div id="now">Mahnı adı</div><div id="user">Sifariş verənin adı</div></footer>
 <script src="https://www.youtube.com/iframe_api"></script>
 <script>
 const $ = id => document.getElementById(id);
 let player, ready = false, busy = false, run = 0, timer;
 const queue = [], cache = {};
-const say = t => $('status').textContent = t;
-$('key').value = 'AIzaSyAeKHFlqKfcEdjbkmDNpiTyRWcy9NG2Khw';
-$('who').value = '@Bot-i5g5r';
+const say = t => { $('status').textContent = t; $('status').hidden = busy; };
+const KEY = 'AIzaSyAeKHFlqKfcEdjbkmDNpiTyRWcy9NG2Khw';
+const WHO = '@Bot-i5g5r';
+const RETRY = 5000;
+let uploads;
 
 window.onYouTubeIframeAPIReady = () => {
   player = new YT.Player('player', { events: {
@@ -43,7 +39,7 @@ window.onYouTubeIframeAPIReady = () => {
 };
 
 async function api(path, params) {
-  const q = new URLSearchParams({ ...params, key: $('key').value.trim() });
+  const q = new URLSearchParams({ ...params, key: KEY });
   const r = await fetch(`https://www.googleapis.com/youtube/v3/${path}?${q}`);
   const d = await r.json();
   if (!r.ok) throw new Error(d.error?.message || r.status);
@@ -52,19 +48,20 @@ async function api(path, params) {
 
 const videoId = s => s.match(/(?:youtu\.be\/|v=|\/live\/|\/shorts\/)([\w-]{11})/)?.[1];
 
-async function findLive(input) {
-  let id = videoId(input);
-  if (!id) {
-    const c = await api('channels', { part: 'id', forHandle: input.replace(/.*@/, '') });
+// axtarış limiti xərcləmir: kanalın son videolarını yoxlayır (2 vahid)
+async function findLive(handle) {
+  if (!uploads) {
+    const c = await api('channels', { part: 'contentDetails', forHandle: handle.replace('@', '') });
     if (!c.items?.length) throw new Error('Kanal tapılmadı');
-    const s = await api('search', { part: 'id', channelId: c.items[0].id, eventType: 'live', type: 'video' });
-    id = s.items[0]?.id.videoId;
-    if (!id) throw new Error('Hazırda canlı tapılmadı (canlının linkini də yaza bilərsən)');
+    uploads = c.items[0].contentDetails.relatedPlaylists.uploads;
   }
-  const v = await api('videos', { part: 'liveStreamingDetails', id });
-  const chat = v.items[0]?.liveStreamingDetails?.activeLiveChatId;
-  if (!chat) throw new Error('Bu videoda aktiv canlı çat yoxdur');
-  return chat;
+  const l = await api('playlistItems', { part: 'contentDetails', playlistId: uploads, maxResults: 10 });
+  const id = l.items.map(i => i.contentDetails.videoId).join(',');
+  const v = id ? await api('videos', { part: 'liveStreamingDetails', id }) : { items: [] };
+  const live = v.items.map(i => i.liveStreamingDetails)
+    .find(d => d?.actualStartTime && !d.actualEndTime && d.activeLiveChatId);
+  if (!live) throw new Error('Canlı tapılmadı');
+  return live.activeLiveChatId;
 }
 
 async function addSong(text, user) {
@@ -79,15 +76,7 @@ async function addSong(text, user) {
   const v = await api('videos', { part: 'snippet', id });
   if (!v.items.length) return;
   queue.push({ id, user, title: v.items[0].snippet.title });
-  render(); next();
-}
-
-function render() {
-  $('list').replaceChildren(...queue.map(s => {
-    const li = document.createElement('li');
-    li.textContent = `${s.title} (${s.user})`;
-    return li;
-  }));
+  next();
 }
 
 function next() {
@@ -95,8 +84,9 @@ function next() {
   const s = queue.shift();
   busy = true;
   player.loadVideoById(s.id);
-  $('now').textContent = `${s.title} (${s.user})`;
-  render();
+  $('now').textContent = s.title;
+  $('user').textContent = s.user;
+  $('status').hidden = true;
 }
 
 async function poll(chat, token, mine) {
@@ -110,27 +100,45 @@ async function poll(chat, token, mine) {
       const t = (m.snippet.displayMessage || '').trim();
       const a = m.authorDetails;
       if (/^!sr\s+\S/i.test(t)) await addSong(t.slice(3).trim(), a.displayName).catch(e => say(e.message));
-      else if (/^!skip$/i.test(t) && (a.isChatOwner || a.isChatModerator)) $('skip').click();
+      else if (/^!skip$/i.test(t) && (a.isChatOwner || a.isChatModerator)) skip();
     }
+    if (d.offlineAt) return reconnect('Canlı bitdi');
     token = d.nextPageToken;
     wait = Math.max(d.pollingIntervalMillis, 8000);
-  } catch (e) { say(`Xəta: ${e.message}`); }
+  } catch (e) {
+    if (/ended|not be found|no longer/i.test(e.message)) return reconnect('Canlı bitdi');
+    say(`Xəta: ${e.message}`);
+  }
   if (mine === run) timer = setTimeout(poll, wait, chat, token, mine);
 }
 
-$('go').onclick = async () => {
+async function connect() {
   const mine = ++run;
   clearTimeout(timer);
   say('Canlı axtarılır…');
   try {
-    const chat = await findLive($('who').value.trim());
+    const chat = await findLive(WHO);
     say('Qoşuldu. Çatda: !sr mahnının adı');
     poll(chat, '', mine);
-  } catch (e) { say(`Xəta: ${e.message}`); }
-};
+  } catch (e) { reconnect(e.message); }
+}
 
-$('skip').onclick = () => { if (ready) player.stopVideo(); busy = false; $('now').textContent = 'Hazırda mahnı yoxdur'; next(); };
-$('go').click(); // səhifə açılan kimi qoşulur
+function reconnect(why) {
+  say(`${why}. 5 saniyədən sonra yenidən yoxlanacaq.`);
+  clearTimeout(timer);
+  timer = setTimeout(connect, RETRY);
+}
+
+function skip() {
+  if (ready) player.stopVideo();
+  busy = false;
+  $('now').textContent = 'Mahnı adı';
+  $('user').textContent = 'Sifariş verənin adı';
+  $('status').hidden = false;
+  next();
+}
+
+connect();
 </script>
 </body>
 </html>
